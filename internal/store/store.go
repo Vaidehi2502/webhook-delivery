@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/Vaidehi2502/webhook-delivery/internal/secretbox"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -19,8 +20,13 @@ var ErrConflict = errors.New("store: conflict")
 
 // Store aggregates the repositories over a single pgx pool.
 type Store struct {
-	pool *pgxpool.Pool
+	pool    *pgxpool.Pool
+	secrets secretbox.Cipher // encrypts endpoint signing secrets at rest
 }
+
+// UseSecretCipher sets the cipher used to encrypt and decrypt endpoint signing
+// secrets. It must be called during startup, before the pool serves requests.
+func (s *Store) UseSecretCipher(c secretbox.Cipher) { s.secrets = c }
 
 // Connect opens a pgx pool to databaseURL and verifies connectivity.
 func Connect(ctx context.Context, databaseURL string) (*Store, error) {
@@ -42,7 +48,9 @@ func Connect(ctx context.Context, databaseURL string) (*Store, error) {
 		pool.Close()
 		return nil, fmt.Errorf("store: ping: %w", err)
 	}
-	return &Store{pool: pool}, nil
+	// Default to passthrough so the store is usable before a cipher is set;
+	// production startup installs a real AES-GCM cipher via UseSecretCipher.
+	return &Store{pool: pool, secrets: secretbox.Passthrough{}}, nil
 }
 
 // Ping checks database connectivity; used by the readiness probe.

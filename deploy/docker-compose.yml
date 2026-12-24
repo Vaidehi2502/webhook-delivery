@@ -68,6 +68,8 @@ services:
       WDS_HTTP_ADDR: ":8080"
       WDS_DATABASE_URL: "postgres://webhook:webhook@postgres:5432/webhook?sslmode=disable"
       WDS_REDIS_URL: "redis://redis:6379/0"
+      WDS_ADMIN_TOKEN: "${WDS_ADMIN_TOKEN:-}"
+      WDS_SECRET_ENCRYPTION_KEY: "${WDS_SECRET_ENCRYPTION_KEY:-}"
     ports:
       - "8080:8080"
 
@@ -88,6 +90,7 @@ services:
       WDS_ENV: development
       WDS_DATABASE_URL: "postgres://webhook:webhook@postgres:5432/webhook?sslmode=disable"
       WDS_REDIS_URL: "redis://redis:6379/0"
+      WDS_SECRET_ENCRYPTION_KEY: "${WDS_SECRET_ENCRYPTION_KEY:-}"
 
 volumes:
   pgdata:

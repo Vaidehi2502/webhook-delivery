@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"time"
 )
 
@@ -59,6 +60,11 @@ func (s *Store) LeaseDue(ctx context.Context, batch int) ([]LeasedDelivery, erro
 			&d.EndpointID, &d.URL, &d.SigningSecret); err != nil {
 			return nil, err
 		}
+		plain, err := s.secrets.Open(d.SigningSecret)
+		if err != nil {
+			return nil, fmt.Errorf("store: open signing secret for endpoint %s: %w", d.EndpointID, err)
+		}
+		d.SigningSecret = plain
 		out = append(out, d)
 	}
 	return out, rows.Err()

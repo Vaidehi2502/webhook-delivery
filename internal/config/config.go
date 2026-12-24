@@ -9,6 +9,8 @@ import (
 	"os"
 	"strconv"
 	"time"
+
+	"github.com/Vaidehi2502/webhook-delivery/internal/secretbox"
 )
 
 // Config is the fully-resolved configuration shared by the api and worker.
@@ -25,6 +27,11 @@ type Config struct {
 	// API keys). When empty, admin endpoints are disabled.
 	AdminToken string
 
+	// SecretEncryptionKey is a base64-encoded 32-byte key used to encrypt
+	// endpoint signing secrets at rest (AES-256-GCM). When empty, secrets are
+	// stored unencrypted, which is refused outside development.
+	SecretEncryptionKey string
+
 	// Datastores
 	DatabaseURL string
 	RedisURL    string
@@ -33,6 +40,11 @@ type Config struct {
 	WorkerConcurrency  int
 	WorkerBatchSize    int
 	WorkerPollInterval time.Duration
+
+	// AllowPrivateTargets disables the worker's SSRF-safe dialer so deliveries
+	// may reach private, loopback and link-local addresses. It exists only for
+	// local testing and must never be enabled in production.
+	AllowPrivateTargets bool
 
 	// Delivery
 	DeliveryTimeout time.Duration // per-attempt HTTP timeout
@@ -46,12 +58,13 @@ type Config struct {
 // It returns an error only when a provided value cannot be parsed.
 func Load() (Config, error) {
 	c := Config{
-		Env:         getEnv("WDS_ENV", "development"),
-		LogLevel:    getEnv("WDS_LOG_LEVEL", "info"),
-		HTTPAddr:    getEnv("WDS_HTTP_ADDR", ":8080"),
-		AdminToken:  getEnv("WDS_ADMIN_TOKEN", ""),
-		DatabaseURL: getEnv("WDS_DATABASE_URL", "postgres://webhook:webhook@localhost:5432/webhook?sslmode=disable"),
-		RedisURL:    getEnv("WDS_REDIS_URL", "redis://localhost:6379/0"),
+		Env:                 getEnv("WDS_ENV", "development"),
+		LogLevel:            getEnv("WDS_LOG_LEVEL", "info"),
+		HTTPAddr:            getEnv("WDS_HTTP_ADDR", ":8080"),
+		AdminToken:          getEnv("WDS_ADMIN_TOKEN", ""),
+		SecretEncryptionKey: getEnv("WDS_SECRET_ENCRYPTION_KEY", ""),
+		DatabaseURL:         getEnv("WDS_DATABASE_URL", "postgres://webhook:webhook@localhost:5432/webhook?sslmode=disable"),
+		RedisURL:            getEnv("WDS_REDIS_URL", "redis://localhost:6379/0"),
 	}
 
 	var err error
@@ -65,6 +78,9 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	if c.WorkerBatchSize, err = getInt("WDS_WORKER_BATCH_SIZE", 50); err != nil {
+		return Config{}, err
+	}
+	if c.AllowPrivateTargets, err = getBool("WDS_ALLOW_PRIVATE_TARGETS", false); err != nil {
 		return Config{}, err
 	}
 	if c.DeliveryTimeout, err = getDuration("WDS_DELIVERY_TIMEOUT", 10*time.Second); err != nil {
@@ -86,6 +102,20 @@ func Load() (Config, error) {
 	return c, nil
 }
 
+// BuildSecretCipher returns the cipher for encrypting signing secrets at rest.
+// With a key configured it is AES-256-GCM. With no key it is a passthrough in
+// development, and a hard error in production so secrets are never silently
+// stored in plaintext there.
+func (c Config) BuildSecretCipher() (secretbox.Cipher, error) {
+	if c.SecretEncryptionKey == "" {
+		if c.Env == "production" {
+			return nil, fmt.Errorf("config: WDS_SECRET_ENCRYPTION_KEY is required in production")
+		}
+		return secretbox.Passthrough{}, nil
+	}
+	return secretbox.New(c.SecretEncryptionKey)
+}
+
 func getEnv(key, def string) string {
 	if v, ok := os.LookupEnv(key); ok && v != "" {
 		return v
@@ -103,6 +133,18 @@ func getInt(key string, def int) (int, error) {
 		return 0, fmt.Errorf("config: %s: %w", key, err)
 	}
 	return n, nil
+}
+
+func getBool(key string, def bool) (bool, error) {
+	v, ok := os.LookupEnv(key)
+	if !ok || v == "" {
+		return def, nil
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		return false, fmt.Errorf("config: %s: %w", key, err)
+	}
+	return b, nil
 }
 
 func getDuration(key string, def time.Duration) (time.Duration, error) {

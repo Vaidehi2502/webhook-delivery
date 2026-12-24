@@ -50,6 +50,16 @@ func run() error {
 	}
 	defer db.Close()
 
+	cipher, err := cfg.BuildSecretCipher()
+	if err != nil {
+		log.Error("build secret cipher", "error", err)
+		return err
+	}
+	if cfg.SecretEncryptionKey == "" {
+		log.Warn("WDS_SECRET_ENCRYPTION_KEY is not set; signing secrets are stored unencrypted")
+	}
+	db.UseSecretCipher(cipher)
+
 	rdb, err := redisx.Connect(startupCtx, cfg.RedisURL)
 	if err != nil {
 		log.Error("connect redis", "error", err)

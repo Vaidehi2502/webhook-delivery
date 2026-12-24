@@ -15,6 +15,7 @@ import (
 	"github.com/Vaidehi2502/webhook-delivery/internal/config"
 	"github.com/Vaidehi2502/webhook-delivery/internal/delivery"
 	"github.com/Vaidehi2502/webhook-delivery/internal/logging"
+	"github.com/Vaidehi2502/webhook-delivery/internal/safedial"
 	"github.com/Vaidehi2502/webhook-delivery/internal/store"
 	"github.com/Vaidehi2502/webhook-delivery/internal/version"
 )
@@ -50,13 +51,34 @@ func run() error {
 	}
 	defer db.Close()
 
-	// M4 replaces this client's transport with an SSRF-safe dialer.
-	client := &http.Client{Timeout: cfg.DeliveryTimeout}
+	cipher, err := cfg.BuildSecretCipher()
+	if err != nil {
+		log.Error("build secret cipher", "error", err)
+		return err
+	}
+	if cfg.SecretEncryptionKey == "" {
+		log.Warn("WDS_SECRET_ENCRYPTION_KEY is not set; signing secrets are stored unencrypted")
+	}
+	db.UseSecretCipher(cipher)
+
+	// The SSRF-safe transport re-checks every resolved IP at connect time,
+	// blocking private, loopback and link-local targets (DNS-rebinding included).
+	// The escape hatch is for local testing only and is loudly logged.
+	var transport http.RoundTripper = safedial.NewTransport(cfg.DeliveryTimeout)
+	if cfg.AllowPrivateTargets {
+		log.Warn("WDS_ALLOW_PRIVATE_TARGETS is set; SSRF protection is DISABLED (do not use in production)")
+		transport = http.DefaultTransport
+	}
+	client := &http.Client{
+		Timeout:   cfg.DeliveryTimeout,
+		Transport: transport,
+	}
 
 	dispatcher := delivery.NewDispatcher(delivery.Config{
 		Client:      client,
 		Store:       db,
 		Log:         log,
+		Signer:      delivery.HMACSigner{},
 		MaxAttempts: cfg.MaxAttempts,
 		BackoffBase: cfg.BackoffBase,
 		BackoffCap:  cfg.BackoffCap,

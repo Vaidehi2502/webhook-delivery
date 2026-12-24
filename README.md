@@ -8,9 +8,11 @@ endpoints, handling the failure modes that make webhooks hard in production:
 endpoints that time out, return errors, or go offline, and clients that retry
 publish requests.
 
-> **Status:** under active construction. Through milestone **M3** — the full
-> delivery path: idempotent publish, a Postgres-backed queue, a concurrent
-> worker with exponential backoff and a dead-letter queue. See the
+> **Status:** under active construction. Through milestone **M4** — the full
+> delivery path (idempotent publish, a Postgres-backed queue, a concurrent
+> worker with exponential backoff and a dead-letter queue) plus the security
+> layer: HMAC-SHA256 request signing with replay protection, an SSRF-safe
+> dialer, and signing secrets encrypted at rest. See the
 > [roadmap](#roadmap) for what's next.
 
 ## Design at a glance
@@ -135,15 +137,40 @@ The `worker` binary drives delivery:
   them. This is the at-least-once edge: receivers should dedupe on `Webhook-Id`.
 
 Each request carries `Webhook-Id` (the event id), `Webhook-Timestamp`,
-`X-Webhook-Event-Type`, and `X-Webhook-Delivery-Id`. The HMAC `Webhook-Signature`
-header and SSRF-safe dialing arrive in M4.
+`X-Webhook-Event-Type`, `X-Webhook-Delivery-Id`, and the signature described
+below.
 
 Tunables (env): `WDS_WORKER_CONCURRENCY`, `WDS_WORKER_BATCH_SIZE`,
 `WDS_WORKER_POLL_INTERVAL`, `WDS_MAX_ATTEMPTS`, `WDS_BACKOFF_BASE`,
 `WDS_BACKOFF_CAP`, `WDS_DELIVERY_TIMEOUT`, `WDS_LEASE_TIMEOUT`.
 
-API keys are stored only as SHA-256 hashes with a non-secret prefix index;
-authentication is an indexed prefix lookup plus a constant-time hash compare.
+### Security (M4)
+
+- **Signed requests.** Every delivery carries a `Webhook-Signature: v1,<base64>`
+  header — an HMAC-SHA256 over `{id}.{timestamp}.{body}`, following the
+  [Standard Webhooks](https://www.standardwebhooks.com) scheme. Receivers
+  recompute the MAC with their per-endpoint secret and compare in constant time.
+  `delivery.Verify` is the reference verifier; it rejects a request whose
+  `Webhook-Timestamp` is outside a tolerance window, so a captured delivery
+  cannot be **replayed** later.
+- **SSRF-safe dialing.** The worker dials through a transport whose `Control`
+  hook inspects the *resolved* IP of every connection and refuses private,
+  loopback, link-local (including the `169.254.169.254` metadata address),
+  multicast, unspecified and other reserved ranges. Because the check runs at
+  connect time on the actual IP, a hostname that resolved to a public address
+  at registration but later resolves to `127.0.0.1` is still blocked — closing
+  **DNS rebinding**. Registration also rejects endpoint URLs given as literal
+  internal IPs for fast feedback. `WDS_ALLOW_PRIVATE_TARGETS=true` disables the
+  dialer for local testing only and is refused as a practice in production.
+- **Secrets encrypted at rest.** Endpoint signing secrets are sealed with
+  AES-256-GCM (random nonce per value, authentication tag) before they touch
+  Postgres, keyed by `WDS_SECRET_ENCRYPTION_KEY` (base64 32 bytes). The key is
+  required in production; without it, development falls back to plaintext with a
+  startup warning. The plaintext secret is returned only once, in the
+  endpoint-creation response.
+- **Hashed API keys.** Keys are stored only as SHA-256 hashes with a non-secret
+  prefix index; authentication is an indexed prefix lookup plus a constant-time
+  hash compare.
 
 ## Development
 
@@ -164,7 +191,9 @@ cmd/worker/      delivery worker entrypoint
 internal/api/    router, middleware, auth, handlers
 internal/auth/   API-key generation, hashing, verification
 internal/store/  Postgres repositories (tenants, keys, endpoints, events, deliveries)
-internal/delivery/ worker: leasing, dispatch, backoff, DLQ
+internal/delivery/ worker: leasing, dispatch, backoff, DLQ, HMAC signing
+internal/safedial/ SSRF-safe HTTP transport (resolved-IP checks)
+internal/secretbox/ AES-256-GCM encryption for secrets at rest
 internal/redisx/ Redis client
 internal/model/  shared domain types
 internal/config  config loading from env
@@ -180,7 +209,7 @@ load/            k6 load tests
 - **M1 — management API** ✅ schema + migrations; tenant / API-key / endpoint CRUD; hashed-key auth
 - **M2 — publish** ✅ idempotent publish API; transactional fan-out to the delivery queue
 - **M3 — delivery** ✅ worker: SKIP LOCKED leasing, concurrent delivery, backoff + jitter, DLQ, crash reaper
-- **M4** HMAC signing + replay protection; SSRF dialer + rebinding recheck
+- **M4 — security** ✅ HMAC-SHA256 signing + replay protection; SSRF-safe dialer with DNS-rebinding recheck; signing secrets AES-256-GCM encrypted at rest
 - **M5** replay / DLQ APIs; Prometheus metrics
 - **M6** OpenAPI spec; integration tests on real Postgres; k6 load tests
 - **M7** docs, lint/vet/race in CI, polish
