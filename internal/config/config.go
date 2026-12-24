@@ -21,6 +21,10 @@ type Config struct {
 	HTTPAddr        string
 	ShutdownTimeout time.Duration
 
+	// AdminToken authorizes bootstrap operations (creating tenants and their
+	// API keys). When empty, admin endpoints are disabled.
+	AdminToken string
+
 	// Datastores
 	DatabaseURL string
 	RedisURL    string
@@ -38,6 +42,7 @@ func Load() (Config, error) {
 		Env:         getEnv("WDS_ENV", "development"),
 		LogLevel:    getEnv("WDS_LOG_LEVEL", "info"),
 		HTTPAddr:    getEnv("WDS_HTTP_ADDR", ":8080"),
+		AdminToken:  getEnv("WDS_ADMIN_TOKEN", ""),
 		DatabaseURL: getEnv("WDS_DATABASE_URL", "postgres://webhook:webhook@localhost:5432/webhook?sslmode=disable"),
 		RedisURL:    getEnv("WDS_REDIS_URL", "redis://localhost:6379/0"),
 	}

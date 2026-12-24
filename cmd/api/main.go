@@ -13,12 +13,13 @@ import (
 	"github.com/Vaidehi2502/webhook-delivery/internal/api"
 	"github.com/Vaidehi2502/webhook-delivery/internal/config"
 	"github.com/Vaidehi2502/webhook-delivery/internal/logging"
+	"github.com/Vaidehi2502/webhook-delivery/internal/redisx"
+	"github.com/Vaidehi2502/webhook-delivery/internal/store"
 	"github.com/Vaidehi2502/webhook-delivery/internal/version"
 )
 
 func main() {
 	if err := run(); err != nil {
-		// run only returns on fatal startup/shutdown errors.
 		os.Exit(1)
 	}
 }
@@ -35,8 +36,38 @@ func run() error {
 		"env", cfg.Env,
 		"addr", cfg.HTTPAddr,
 	)
+	if cfg.AdminToken == "" {
+		log.Warn("WDS_ADMIN_TOKEN is not set; admin endpoints are disabled")
+	}
 
-	srv := api.New(log)
+	startupCtx, cancelStartup := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancelStartup()
+
+	db, err := store.Connect(startupCtx, cfg.DatabaseURL)
+	if err != nil {
+		log.Error("connect postgres", "error", err)
+		return err
+	}
+	defer db.Close()
+
+	rdb, err := redisx.Connect(startupCtx, cfg.RedisURL)
+	if err != nil {
+		log.Error("connect redis", "error", err)
+		return err
+	}
+	defer func() { _ = rdb.Close() }()
+
+	srv := api.New(api.Deps{
+		Log:        log,
+		Tenants:    db,
+		Keys:       db,
+		Endpoints:  db,
+		AdminToken: cfg.AdminToken,
+		Checks: []api.ReadinessCheck{
+			{Name: "postgres", Check: db.Ping},
+			{Name: "redis", Check: rdb.Ping},
+		},
+	})
 
 	httpServer := &http.Server{
 		Addr:              cfg.HTTPAddr,
@@ -44,7 +75,6 @@ func run() error {
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
-	// Run the listener in the background; surface its error on the channel.
 	serverErr := make(chan error, 1)
 	go func() {
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -52,7 +82,6 @@ func run() error {
 		}
 	}()
 
-	// Wait for a fatal server error or a shutdown signal.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 

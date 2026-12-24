@@ -64,3 +64,21 @@ down: ## Stop the local stack and remove volumes
 .PHONY: deps
 deps: ## Start only postgres + redis (for local `make run-*`)
 	$(COMPOSE) up -d postgres redis
+
+# Migrations run via the golang-migrate Docker image against the compose network.
+MIGRATE_DB ?= postgres://webhook:webhook@postgres:5432/webhook?sslmode=disable
+MIGRATE = docker run --rm --network webhook-delivery_default \
+  -v "$(CURDIR)/migrations:/migrations:ro" migrate/migrate:v4.17.1 \
+  -path /migrations -database "$(MIGRATE_DB)"
+
+.PHONY: migrate
+migrate: ## Apply all up migrations (requires `make deps` running)
+	$(MIGRATE) up
+
+.PHONY: migrate-down
+migrate-down: ## Roll back the last migration
+	$(MIGRATE) down 1
+
+.PHONY: migrate-create
+migrate-create: ## Scaffold a migration: make migrate-create name=add_events
+	$(MIGRATE) create -ext sql -dir /migrations -seq $(name)

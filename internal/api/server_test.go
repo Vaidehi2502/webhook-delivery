@@ -11,15 +11,17 @@ import (
 	"testing"
 )
 
-func testServer(checks ...ReadinessCheck) http.Handler {
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	return New(log, checks...).Handler()
+func testHandler(d Deps) http.Handler {
+	if d.Log == nil {
+		d.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	return New(d).Handler()
 }
 
 func TestHealthz(t *testing.T) {
 	rr := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
-	testServer().ServeHTTP(rr, req)
+	testHandler(Deps{}).ServeHTTP(rr, req)
 
 	if rr.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d", rr.Code, http.StatusOK)
@@ -37,7 +39,7 @@ func TestReadyz_AllPass(t *testing.T) {
 	ok := ReadinessCheck{Name: "postgres", Check: func(context.Context) error { return nil }}
 	rr := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/readyz", nil)
-	testServer(ok).ServeHTTP(rr, req)
+	testHandler(Deps{Checks: []ReadinessCheck{ok}}).ServeHTTP(rr, req)
 
 	if rr.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d", rr.Code, http.StatusOK)
@@ -48,7 +50,7 @@ func TestReadyz_OneFails(t *testing.T) {
 	bad := ReadinessCheck{Name: "redis", Check: func(context.Context) error { return errors.New("down") }}
 	rr := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/readyz", nil)
-	testServer(bad).ServeHTTP(rr, req)
+	testHandler(Deps{Checks: []ReadinessCheck{bad}}).ServeHTTP(rr, req)
 
 	if rr.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want %d", rr.Code, http.StatusServiceUnavailable)
@@ -71,7 +73,7 @@ func TestReadyz_OneFails(t *testing.T) {
 func TestVersion(t *testing.T) {
 	rr := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/version", nil)
-	testServer().ServeHTTP(rr, req)
+	testHandler(Deps{}).ServeHTTP(rr, req)
 
 	if rr.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d", rr.Code, http.StatusOK)

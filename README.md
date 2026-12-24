@@ -8,8 +8,8 @@ endpoints, handling the failure modes that make webhooks hard in production:
 endpoints that time out, return errors, or go offline, and clients that retry
 publish requests.
 
-> **Status:** under active construction. This is milestone **M0** — project
-> scaffold, local stack, and operational endpoints. See the
+> **Status:** under active construction. Through milestone **M1** — tenant,
+> API-key, and endpoint management on a Postgres-backed service. See the
 > [roadmap](#roadmap) for what lands next.
 
 ## Design at a glance
@@ -56,9 +56,54 @@ Check it's alive:
 
 ```sh
 curl -s localhost:8080/healthz   # {"status":"ok"}
-curl -s localhost:8080/readyz    # readiness incl. dependency checks
+curl -s localhost:8080/readyz    # readiness incl. postgres + redis checks
 curl -s localhost:8080/version
 ```
+
+For host runs (`make run-api`), apply migrations first: `make deps && make migrate`.
+
+## API (M1)
+
+Two auth tiers:
+
+- **Admin** — a static bearer token (`WDS_ADMIN_TOKEN`) for bootstrap:
+  creating tenants and their API keys.
+- **Tenant** — a per-tenant API key (`whsk_…`, shown once at creation) for
+  managing that tenant's endpoints.
+
+```sh
+ADMIN=your-admin-token
+
+# Create a tenant (admin).
+curl -sX POST localhost:8080/v1/tenants \
+  -H "Authorization: Bearer $ADMIN" -d '{"name":"acme"}'
+
+# Mint an API key for it (admin). The "key" field is returned ONCE.
+curl -sX POST localhost:8080/v1/tenants/<TENANT_ID>/api-keys \
+  -H "Authorization: Bearer $ADMIN" -d '{"name":"default"}'
+
+# Register an endpoint (tenant). "signing_secret" is returned ONCE.
+curl -sX POST localhost:8080/v1/endpoints \
+  -H "Authorization: Bearer whsk_..." \
+  -d '{"url":"https://example.com/hook","description":"primary"}'
+
+curl -s localhost:8080/v1/endpoints -H "Authorization: Bearer whsk_..."
+```
+
+| Method & path | Auth | Purpose |
+|---|---|---|
+| `POST /v1/tenants` | admin | create tenant |
+| `POST /v1/tenants/{id}/api-keys` | admin | mint key (plaintext once) |
+| `GET /v1/tenants/{id}/api-keys` | admin | list keys (no secrets) |
+| `DELETE /v1/tenants/{id}/api-keys/{keyID}` | admin | revoke key |
+| `POST /v1/endpoints` | tenant | register endpoint (secret once) |
+| `GET /v1/endpoints` | tenant | list own endpoints |
+| `GET /v1/endpoints/{id}` | tenant | fetch one |
+| `PATCH /v1/endpoints/{id}` | tenant | update url/description/disabled |
+| `DELETE /v1/endpoints/{id}` | tenant | delete |
+
+API keys are stored only as SHA-256 hashes with a non-secret prefix index;
+authentication is an indexed prefix lookup plus a constant-time hash compare.
 
 ## Development
 
@@ -74,20 +119,24 @@ check, `go vet`, build, race tests, and golangci-lint.
 ## Layout
 
 ```
-cmd/api/        HTTP server entrypoint
-cmd/worker/     delivery worker entrypoint
-internal/api/   router, middleware, handlers
-internal/config config loading from env
+cmd/api/         HTTP server entrypoint
+cmd/worker/      delivery worker entrypoint
+internal/api/    router, middleware, auth, handlers
+internal/auth/   API-key generation, hashing, verification
+internal/store/  Postgres repositories (tenants, keys, endpoints)
+internal/redisx/ Redis client
+internal/model/  shared domain types
+internal/config  config loading from env
 internal/logging structured logger
-migrations/     SQL migrations (golang-migrate format)
-deploy/         Dockerfile + docker-compose stack
-load/           k6 load tests
+migrations/      SQL migrations (golang-migrate format)
+deploy/          Dockerfile + docker-compose stack
+load/            k6 load tests
 ```
 
 ## Roadmap
 
 - **M0 — scaffold** ✅ local stack, config, health endpoints, CI
-- **M1** schema + migrations; tenant / API-key / endpoint CRUD; hashed-key auth
+- **M1 — management API** ✅ schema + migrations; tenant / API-key / endpoint CRUD; hashed-key auth
 - **M2** publish API with idempotency; fan-out to deliveries
 - **M3** worker: SKIP LOCKED leasing, delivery, backoff + jitter, DLQ
 - **M4** HMAC signing + replay protection; SSRF dialer + rebinding recheck

@@ -1,8 +1,8 @@
 // Package api wires the HTTP server for the webhook delivery service.
 //
-// M0 exposes only operational endpoints (liveness, readiness, version).
-// Business endpoints (events, endpoints, deliveries, replay, DLQ, metrics)
-// are added in later milestones.
+// M1 adds tenant, API-key, and endpoint management on top of the M0
+// operational endpoints. Publish, delivery, signing and metrics follow in
+// later milestones.
 package api
 
 import (
@@ -16,47 +16,76 @@ import (
 )
 
 // ReadinessCheck reports whether a dependency is ready to serve traffic.
-// Later milestones register Postgres and Redis checks here.
 type ReadinessCheck struct {
 	Name  string
 	Check func(context.Context) error
 }
 
-// Server holds the HTTP handler and its dependencies.
-type Server struct {
-	log    *slog.Logger
-	mux    *http.ServeMux
-	checks []ReadinessCheck
+// Deps are the server's injected dependencies.
+type Deps struct {
+	Log        *slog.Logger
+	Tenants    TenantRepo
+	Keys       APIKeyRepo
+	Endpoints  EndpointRepo
+	AdminToken string
+	Checks     []ReadinessCheck
 }
 
-// New constructs a Server with operational routes registered.
-func New(log *slog.Logger, checks ...ReadinessCheck) *Server {
+// Server holds the HTTP handler and its dependencies.
+type Server struct {
+	log        *slog.Logger
+	mux        *http.ServeMux
+	tenants    TenantRepo
+	keys       APIKeyRepo
+	endpoints  EndpointRepo
+	adminToken string
+	checks     []ReadinessCheck
+}
+
+// New constructs a Server with all routes registered.
+func New(d Deps) *Server {
 	s := &Server{
-		log:    log,
-		mux:    http.NewServeMux(),
-		checks: checks,
+		log:        d.Log,
+		mux:        http.NewServeMux(),
+		tenants:    d.Tenants,
+		keys:       d.Keys,
+		endpoints:  d.Endpoints,
+		adminToken: d.AdminToken,
+		checks:     d.Checks,
 	}
 	s.routes()
 	return s
 }
 
-// Handler returns the root http.Handler (wrapped with request logging).
+// Handler returns the root http.Handler (wrapped with logging and recovery).
 func (s *Server) Handler() http.Handler {
 	return s.recoverer(s.requestLogger(s.mux))
 }
 
 func (s *Server) routes() {
+	// Operational.
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("GET /readyz", s.handleReadyz)
 	s.mux.HandleFunc("GET /version", s.handleVersion)
+
+	// Admin (static admin token): tenant + API-key bootstrap.
+	s.mux.HandleFunc("POST /v1/tenants", s.requireAdmin(s.handleCreateTenant))
+	s.mux.HandleFunc("POST /v1/tenants/{tenantID}/api-keys", s.requireAdmin(s.handleCreateAPIKey))
+	s.mux.HandleFunc("GET /v1/tenants/{tenantID}/api-keys", s.requireAdmin(s.handleListAPIKeys))
+	s.mux.HandleFunc("DELETE /v1/tenants/{tenantID}/api-keys/{keyID}", s.requireAdmin(s.handleRevokeAPIKey))
+
+	// Tenant (API key): endpoint management.
+	s.mux.HandleFunc("POST /v1/endpoints", s.requireTenant(s.handleCreateEndpoint))
+	s.mux.HandleFunc("GET /v1/endpoints", s.requireTenant(s.handleListEndpoints))
+	s.mux.HandleFunc("GET /v1/endpoints/{id}", s.requireTenant(s.handleGetEndpoint))
+	s.mux.HandleFunc("PATCH /v1/endpoints/{id}", s.requireTenant(s.handleUpdateEndpoint))
+	s.mux.HandleFunc("DELETE /v1/endpoints/{id}", s.requireTenant(s.handleDeleteEndpoint))
 }
 
-// handleHealthz is liveness: the process is up and serving.
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
-// handleReadyz is readiness: all registered dependency checks pass.
 func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()

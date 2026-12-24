@@ -1,2 +1,0 @@
-# SQL migrations live here, named NNNN_description.up.sql / .down.sql
-# (golang-migrate format). The schema is introduced in M1.
