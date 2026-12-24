@@ -33,6 +33,13 @@ type Config struct {
 	WorkerConcurrency  int
 	WorkerBatchSize    int
 	WorkerPollInterval time.Duration
+
+	// Delivery
+	DeliveryTimeout time.Duration // per-attempt HTTP timeout
+	MaxAttempts     int           // attempts before a delivery is dead-lettered
+	BackoffBase     time.Duration // first retry delay (before jitter)
+	BackoffCap      time.Duration // ceiling for the exponential delay
+	LeaseTimeout    time.Duration // in_flight rows older than this are reclaimed
 }
 
 // Load reads configuration from environment variables, applying defaults.
@@ -58,6 +65,21 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	if c.WorkerBatchSize, err = getInt("WDS_WORKER_BATCH_SIZE", 50); err != nil {
+		return Config{}, err
+	}
+	if c.DeliveryTimeout, err = getDuration("WDS_DELIVERY_TIMEOUT", 10*time.Second); err != nil {
+		return Config{}, err
+	}
+	if c.MaxAttempts, err = getInt("WDS_MAX_ATTEMPTS", 8); err != nil {
+		return Config{}, err
+	}
+	if c.BackoffBase, err = getDuration("WDS_BACKOFF_BASE", time.Second); err != nil {
+		return Config{}, err
+	}
+	if c.BackoffCap, err = getDuration("WDS_BACKOFF_CAP", time.Hour); err != nil {
+		return Config{}, err
+	}
+	if c.LeaseTimeout, err = getDuration("WDS_LEASE_TIMEOUT", 2*time.Minute); err != nil {
 		return Config{}, err
 	}
 

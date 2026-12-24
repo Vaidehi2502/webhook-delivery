@@ -8,9 +8,10 @@ endpoints, handling the failure modes that make webhooks hard in production:
 endpoints that time out, return errors, or go offline, and clients that retry
 publish requests.
 
-> **Status:** under active construction. Through milestone **M2** — tenant,
-> API-key, and endpoint management plus idempotent publish with fan-out to a
-> Postgres-backed delivery queue. See the [roadmap](#roadmap) for what's next.
+> **Status:** under active construction. Through milestone **M3** — the full
+> delivery path: idempotent publish, a Postgres-backed queue, a concurrent
+> worker with exponential backoff and a dead-letter queue. See the
+> [roadmap](#roadmap) for what's next.
 
 ## Design at a glance
 
@@ -118,7 +119,28 @@ A new publish returns `201` with the event and its freshly-created `pending`
 deliveries. Re-sending with the **same `Idempotency-Key`** returns `200` with
 `"idempotent_replay": true` and the original event — no duplicate event, no
 duplicate deliveries. Without the header every publish is a distinct event.
-Delivery of these pending rows (retries, backoff, DLQ) arrives in M3.
+### Delivery (M3)
+
+The `worker` binary drives delivery:
+
+- **Leasing** — each poll claims a batch of due `pending` deliveries with a
+  single `SELECT … FOR UPDATE SKIP LOCKED` CTE that flips them to `in_flight`
+  and joins back the event payload and endpoint. Many workers can run at once
+  without stepping on each other.
+- **Attempts** — a `2xx` marks the delivery `succeeded`; anything else (or a
+  transport error) increments the attempt count and either reschedules it with
+  exponential backoff + full jitter, or moves it to `dead` at the attempt cap.
+- **Crash safety** — a reaper returns `in_flight` deliveries that outlived the
+  lease timeout to `pending`, so a worker that dies mid-attempt doesn't strand
+  them. This is the at-least-once edge: receivers should dedupe on `Webhook-Id`.
+
+Each request carries `Webhook-Id` (the event id), `Webhook-Timestamp`,
+`X-Webhook-Event-Type`, and `X-Webhook-Delivery-Id`. The HMAC `Webhook-Signature`
+header and SSRF-safe dialing arrive in M4.
+
+Tunables (env): `WDS_WORKER_CONCURRENCY`, `WDS_WORKER_BATCH_SIZE`,
+`WDS_WORKER_POLL_INTERVAL`, `WDS_MAX_ATTEMPTS`, `WDS_BACKOFF_BASE`,
+`WDS_BACKOFF_CAP`, `WDS_DELIVERY_TIMEOUT`, `WDS_LEASE_TIMEOUT`.
 
 API keys are stored only as SHA-256 hashes with a non-secret prefix index;
 authentication is an indexed prefix lookup plus a constant-time hash compare.
@@ -141,7 +163,8 @@ cmd/api/         HTTP server entrypoint
 cmd/worker/      delivery worker entrypoint
 internal/api/    router, middleware, auth, handlers
 internal/auth/   API-key generation, hashing, verification
-internal/store/  Postgres repositories (tenants, keys, endpoints)
+internal/store/  Postgres repositories (tenants, keys, endpoints, events, deliveries)
+internal/delivery/ worker: leasing, dispatch, backoff, DLQ
 internal/redisx/ Redis client
 internal/model/  shared domain types
 internal/config  config loading from env
@@ -156,7 +179,7 @@ load/            k6 load tests
 - **M0 — scaffold** ✅ local stack, config, health endpoints, CI
 - **M1 — management API** ✅ schema + migrations; tenant / API-key / endpoint CRUD; hashed-key auth
 - **M2 — publish** ✅ idempotent publish API; transactional fan-out to the delivery queue
-- **M3** worker: SKIP LOCKED leasing, delivery, backoff + jitter, DLQ
+- **M3 — delivery** ✅ worker: SKIP LOCKED leasing, concurrent delivery, backoff + jitter, DLQ, crash reaper
 - **M4** HMAC signing + replay protection; SSRF dialer + rebinding recheck
 - **M5** replay / DLQ APIs; Prometheus metrics
 - **M6** OpenAPI spec; integration tests on real Postgres; k6 load tests
