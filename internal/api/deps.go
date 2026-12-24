@@ -22,6 +22,12 @@ type APIKeyRepo interface {
 	TouchAPIKey(ctx context.Context, keyID string) error
 }
 
+// EventRepo is the event/delivery persistence the API depends on.
+type EventRepo interface {
+	PublishEvent(ctx context.Context, tenantID string, idempotencyKey *string, eventType string, payload []byte) (store.PublishResult, error)
+	GetEvent(ctx context.Context, tenantID, id string) (model.Event, []model.Delivery, error)
+}
+
 // EndpointRepo is the endpoint persistence the API depends on.
 type EndpointRepo interface {
 	CreateEndpoint(ctx context.Context, tenantID, url, description string, secret []byte) (model.Endpoint, error)

@@ -8,9 +8,9 @@ endpoints, handling the failure modes that make webhooks hard in production:
 endpoints that time out, return errors, or go offline, and clients that retry
 publish requests.
 
-> **Status:** under active construction. Through milestone **M1** — tenant,
-> API-key, and endpoint management on a Postgres-backed service. See the
-> [roadmap](#roadmap) for what lands next.
+> **Status:** under active construction. Through milestone **M2** — tenant,
+> API-key, and endpoint management plus idempotent publish with fan-out to a
+> Postgres-backed delivery queue. See the [roadmap](#roadmap) for what's next.
 
 ## Design at a glance
 
@@ -101,6 +101,24 @@ curl -s localhost:8080/v1/endpoints -H "Authorization: Bearer whsk_..."
 | `GET /v1/endpoints/{id}` | tenant | fetch one |
 | `PATCH /v1/endpoints/{id}` | tenant | update url/description/disabled |
 | `DELETE /v1/endpoints/{id}` | tenant | delete |
+| `POST /v1/events` | tenant | publish an event (fans out to endpoints) |
+| `GET /v1/events/{id}` | tenant | fetch an event and its deliveries |
+
+### Publishing (M2)
+
+```sh
+# Publish an event. It fans out to one delivery per enabled endpoint.
+curl -sX POST localhost:8080/v1/events \
+  -H "Authorization: Bearer whsk_..." \
+  -H "Idempotency-Key: order-4821" \
+  -d '{"type":"order.paid","payload":{"order_id":4821,"amount":"29.99"}}'
+```
+
+A new publish returns `201` with the event and its freshly-created `pending`
+deliveries. Re-sending with the **same `Idempotency-Key`** returns `200` with
+`"idempotent_replay": true` and the original event — no duplicate event, no
+duplicate deliveries. Without the header every publish is a distinct event.
+Delivery of these pending rows (retries, backoff, DLQ) arrives in M3.
 
 API keys are stored only as SHA-256 hashes with a non-secret prefix index;
 authentication is an indexed prefix lookup plus a constant-time hash compare.
@@ -137,7 +155,7 @@ load/            k6 load tests
 
 - **M0 — scaffold** ✅ local stack, config, health endpoints, CI
 - **M1 — management API** ✅ schema + migrations; tenant / API-key / endpoint CRUD; hashed-key auth
-- **M2** publish API with idempotency; fan-out to deliveries
+- **M2 — publish** ✅ idempotent publish API; transactional fan-out to the delivery queue
 - **M3** worker: SKIP LOCKED leasing, delivery, backoff + jitter, DLQ
 - **M4** HMAC signing + replay protection; SSRF dialer + rebinding recheck
 - **M5** replay / DLQ APIs; Prometheus metrics

@@ -14,18 +14,24 @@ import (
 // mirrors the real store's tenant scoping and sentinel errors so handler
 // tests exercise the same control flow.
 type fakeStore struct {
-	mu        sync.Mutex
-	seq       int
-	tenants   map[string]model.Tenant
-	keys      map[string]model.APIKey // by id
-	endpoints map[string]model.Endpoint
+	mu         sync.Mutex
+	seq        int
+	tenants    map[string]model.Tenant
+	keys       map[string]model.APIKey // by id
+	endpoints  map[string]model.Endpoint
+	events     map[string]model.Event      // by id
+	deliveries map[string][]model.Delivery // by event id
+	idem       map[string]string           // "tenant|key" -> event id
 }
 
 func newFakeStore() *fakeStore {
 	return &fakeStore{
-		tenants:   map[string]model.Tenant{},
-		keys:      map[string]model.APIKey{},
-		endpoints: map[string]model.Endpoint{},
+		tenants:    map[string]model.Tenant{},
+		keys:       map[string]model.APIKey{},
+		endpoints:  map[string]model.Endpoint{},
+		events:     map[string]model.Event{},
+		deliveries: map[string][]model.Delivery{},
+		idem:       map[string]string{},
 	}
 }
 
@@ -196,4 +202,64 @@ func (f *fakeStore) DeleteEndpoint(_ context.Context, tenantID, id string) error
 	}
 	delete(f.endpoints, id)
 	return nil
+}
+
+// --- EventRepo ---
+
+func (f *fakeStore) PublishEvent(_ context.Context, tenantID string, idempotencyKey *string, eventType string, payload []byte) (store.PublishResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	// Idempotent replay.
+	if idempotencyKey != nil {
+		if evID, ok := f.idem[tenantID+"|"+*idempotencyKey]; ok {
+			return store.PublishResult{
+				Event:      f.events[evID],
+				Deliveries: f.deliveries[evID],
+				Created:    false,
+			}, nil
+		}
+	}
+
+	ev := model.Event{
+		ID:             f.nextID("event"),
+		TenantID:       tenantID,
+		IdempotencyKey: idempotencyKey,
+		Type:           eventType,
+		Payload:        append([]byte(nil), payload...),
+		CreatedAt:      time.Now(),
+	}
+	f.events[ev.ID] = ev
+	if idempotencyKey != nil {
+		f.idem[tenantID+"|"+*idempotencyKey] = ev.ID
+	}
+
+	// Fan out to enabled endpoints only.
+	var deliveries []model.Delivery
+	for _, e := range f.endpoints {
+		if e.TenantID != tenantID || e.Disabled {
+			continue
+		}
+		deliveries = append(deliveries, model.Delivery{
+			ID:            f.nextID("del"),
+			EventID:       ev.ID,
+			EndpointID:    e.ID,
+			Status:        model.DeliveryPending,
+			NextAttemptAt: time.Now(),
+			CreatedAt:     time.Now(),
+			UpdatedAt:     time.Now(),
+		})
+	}
+	f.deliveries[ev.ID] = deliveries
+	return store.PublishResult{Event: ev, Deliveries: deliveries, Created: true}, nil
+}
+
+func (f *fakeStore) GetEvent(_ context.Context, tenantID, id string) (model.Event, []model.Delivery, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	ev, ok := f.events[id]
+	if !ok || ev.TenantID != tenantID {
+		return model.Event{}, nil, store.ErrNotFound
+	}
+	return ev, f.deliveries[id], nil
 }

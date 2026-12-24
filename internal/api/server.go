@@ -27,6 +27,7 @@ type Deps struct {
 	Tenants    TenantRepo
 	Keys       APIKeyRepo
 	Endpoints  EndpointRepo
+	Events     EventRepo
 	AdminToken string
 	Checks     []ReadinessCheck
 }
@@ -38,6 +39,7 @@ type Server struct {
 	tenants    TenantRepo
 	keys       APIKeyRepo
 	endpoints  EndpointRepo
+	events     EventRepo
 	adminToken string
 	checks     []ReadinessCheck
 }
@@ -50,6 +52,7 @@ func New(d Deps) *Server {
 		tenants:    d.Tenants,
 		keys:       d.Keys,
 		endpoints:  d.Endpoints,
+		events:     d.Events,
 		adminToken: d.AdminToken,
 		checks:     d.Checks,
 	}
@@ -73,6 +76,10 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/tenants/{tenantID}/api-keys", s.requireAdmin(s.handleCreateAPIKey))
 	s.mux.HandleFunc("GET /v1/tenants/{tenantID}/api-keys", s.requireAdmin(s.handleListAPIKeys))
 	s.mux.HandleFunc("DELETE /v1/tenants/{tenantID}/api-keys/{keyID}", s.requireAdmin(s.handleRevokeAPIKey))
+
+	// Tenant (API key): publishing.
+	s.mux.HandleFunc("POST /v1/events", s.requireTenant(s.handleCreateEvent))
+	s.mux.HandleFunc("GET /v1/events/{id}", s.requireTenant(s.handleGetEvent))
 
 	// Tenant (API key): endpoint management.
 	s.mux.HandleFunc("POST /v1/endpoints", s.requireTenant(s.handleCreateEndpoint))

@@ -62,6 +62,7 @@ func run() error {
 		Tenants:    db,
 		Keys:       db,
 		Endpoints:  db,
+		Events:     db,
 		AdminToken: cfg.AdminToken,
 		Checks: []api.ReadinessCheck{
 			{Name: "postgres", Check: db.Ping},
