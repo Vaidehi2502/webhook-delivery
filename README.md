@@ -8,11 +8,12 @@ endpoints, handling the failure modes that make webhooks hard in production:
 endpoints that time out, return errors, or go offline, and clients that retry
 publish requests.
 
-> **Status:** under active construction. Through milestone **M4** — the full
+> **Status:** under active construction. Through milestone **M5** — the full
 > delivery path (idempotent publish, a Postgres-backed queue, a concurrent
-> worker with exponential backoff and a dead-letter queue) plus the security
-> layer: HMAC-SHA256 request signing with replay protection, an SSRF-safe
-> dialer, and signing secrets encrypted at rest. See the
+> worker with exponential backoff and a dead-letter queue), the security layer
+> (HMAC-SHA256 signing with replay protection, an SSRF-safe dialer, signing
+> secrets encrypted at rest), and operations: delivery inspection + replay APIs
+> and Prometheus metrics. See the
 > [roadmap](#roadmap) for what's next.
 
 ## Design at a glance
@@ -172,6 +173,30 @@ Tunables (env): `WDS_WORKER_CONCURRENCY`, `WDS_WORKER_BATCH_SIZE`,
   prefix index; authentication is an indexed prefix lookup plus a constant-time
   hash compare.
 
+### Operations (M5)
+
+Inspect and recover deliveries (tenant-scoped, API-key auth):
+
+| Method & path | Purpose |
+| --- | --- |
+| `GET /v1/deliveries?status=&endpoint_id=&limit=&offset=` | List deliveries; `status=dead` inspects the dead-letter queue |
+| `GET /v1/deliveries/{id}` | Fetch one delivery |
+| `POST /v1/deliveries/{id}/replay` | Requeue a terminal (dead or succeeded) delivery for a fresh set of attempts |
+| `POST /v1/deliveries/replay-dead?endpoint_id=` | Bulk-requeue all dead deliveries, optionally for one endpoint |
+
+Replay resets the attempt count and clears the recorded error, so a delivery
+that exhausted its retries (or one you want to re-send) re-enters the queue as
+`pending`.
+
+**Metrics.** Both binaries expose Prometheus metrics — the api at `GET /metrics`
+on its HTTP port, the worker on `WDS_WORKER_METRICS_ADDR` (default `:9091`):
+
+- `wds_delivery_attempts_total{outcome}` — counter of attempts by outcome
+  (`succeeded`, `retry`, `dead`); populated by the worker.
+- `wds_delivery_duration_seconds` — histogram of per-attempt latency.
+- `wds_deliveries{status}` — gauge sampled from Postgres at scrape time;
+  `status="pending"` is queue depth and `status="dead"` is the DLQ size.
+
 ## Development
 
 ```sh
@@ -194,6 +219,7 @@ internal/store/  Postgres repositories (tenants, keys, endpoints, events, delive
 internal/delivery/ worker: leasing, dispatch, backoff, DLQ, HMAC signing
 internal/safedial/ SSRF-safe HTTP transport (resolved-IP checks)
 internal/secretbox/ AES-256-GCM encryption for secrets at rest
+internal/metrics/ Prometheus metrics (counters, latency, queue-depth gauges)
 internal/redisx/ Redis client
 internal/model/  shared domain types
 internal/config  config loading from env
@@ -210,6 +236,6 @@ load/            k6 load tests
 - **M2 — publish** ✅ idempotent publish API; transactional fan-out to the delivery queue
 - **M3 — delivery** ✅ worker: SKIP LOCKED leasing, concurrent delivery, backoff + jitter, DLQ, crash reaper
 - **M4 — security** ✅ HMAC-SHA256 signing + replay protection; SSRF-safe dialer with DNS-rebinding recheck; signing secrets AES-256-GCM encrypted at rest
-- **M5** replay / DLQ APIs; Prometheus metrics
+- **M5 — operations** ✅ delivery inspection + dead-letter replay APIs; Prometheus metrics (attempt counters, latency histogram, queue-depth / DLQ gauges)
 - **M6** OpenAPI spec; integration tests on real Postgres; k6 load tests
 - **M7** docs, lint/vet/race in CI, polish

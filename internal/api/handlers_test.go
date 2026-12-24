@@ -25,6 +25,7 @@ func newTestEnv(adminToken string) *testEnv {
 		Keys:       fs,
 		Endpoints:  fs,
 		Events:     fs,
+		Deliveries: fs,
 		AdminToken: adminToken,
 	}).Handler()
 	return &testEnv{store: fs, handler: h}

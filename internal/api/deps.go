@@ -28,6 +28,15 @@ type EventRepo interface {
 	GetEvent(ctx context.Context, tenantID, id string) (model.Event, []model.Delivery, error)
 }
 
+// DeliveryRepo is the delivery inspection and replay persistence the API
+// depends on.
+type DeliveryRepo interface {
+	ListDeliveries(ctx context.Context, tenantID string, f store.DeliveryFilter) ([]model.Delivery, error)
+	GetDelivery(ctx context.Context, tenantID, id string) (model.Delivery, error)
+	ReplayDelivery(ctx context.Context, tenantID, id string) (model.Delivery, error)
+	ReplayDeadDeliveries(ctx context.Context, tenantID, endpointID string) (int64, error)
+}
+
 // EndpointRepo is the endpoint persistence the API depends on.
 type EndpointRepo interface {
 	CreateEndpoint(ctx context.Context, tenantID, url, description string, secret []byte) (model.Endpoint, error)

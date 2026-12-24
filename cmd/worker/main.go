@@ -15,6 +15,7 @@ import (
 	"github.com/Vaidehi2502/webhook-delivery/internal/config"
 	"github.com/Vaidehi2502/webhook-delivery/internal/delivery"
 	"github.com/Vaidehi2502/webhook-delivery/internal/logging"
+	"github.com/Vaidehi2502/webhook-delivery/internal/metrics"
 	"github.com/Vaidehi2502/webhook-delivery/internal/safedial"
 	"github.com/Vaidehi2502/webhook-delivery/internal/store"
 	"github.com/Vaidehi2502/webhook-delivery/internal/version"
@@ -74,11 +75,14 @@ func run() error {
 		Transport: transport,
 	}
 
+	mx := metrics.New(db, log)
+
 	dispatcher := delivery.NewDispatcher(delivery.Config{
 		Client:      client,
 		Store:       db,
 		Log:         log,
 		Signer:      delivery.HMACSigner{},
+		Recorder:    mx,
 		MaxAttempts: cfg.MaxAttempts,
 		BackoffBase: cfg.BackoffBase,
 		BackoffCap:  cfg.BackoffCap,
@@ -97,7 +101,32 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	// Serve Prometheus metrics for the worker process.
+	metricsSrv := &http.Server{
+		Addr:              cfg.WorkerMetricsAddr,
+		Handler:           metricsMux(mx.Handler()),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() {
+		log.Info("metrics server listening", "addr", cfg.WorkerMetricsAddr)
+		if err := metricsSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Error("metrics server failed", "error", err)
+		}
+	}()
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = metricsSrv.Shutdown(shutdownCtx)
+	}()
+
 	runner.Run(ctx) // blocks until ctx is cancelled, then drains
 	log.Info("worker stopped cleanly")
 	return nil
+}
+
+// metricsMux serves the metrics handler at /metrics.
+func metricsMux(h http.Handler) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("GET /metrics", h)
+	return mux
 }

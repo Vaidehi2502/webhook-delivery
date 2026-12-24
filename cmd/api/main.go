@@ -13,6 +13,7 @@ import (
 	"github.com/Vaidehi2502/webhook-delivery/internal/api"
 	"github.com/Vaidehi2502/webhook-delivery/internal/config"
 	"github.com/Vaidehi2502/webhook-delivery/internal/logging"
+	"github.com/Vaidehi2502/webhook-delivery/internal/metrics"
 	"github.com/Vaidehi2502/webhook-delivery/internal/redisx"
 	"github.com/Vaidehi2502/webhook-delivery/internal/store"
 	"github.com/Vaidehi2502/webhook-delivery/internal/version"
@@ -67,13 +68,17 @@ func run() error {
 	}
 	defer func() { _ = rdb.Close() }()
 
+	mx := metrics.New(db, log)
+
 	srv := api.New(api.Deps{
 		Log:        log,
 		Tenants:    db,
 		Keys:       db,
 		Endpoints:  db,
 		Events:     db,
+		Deliveries: db,
 		AdminToken: cfg.AdminToken,
+		Metrics:    mx.Handler(),
 		Checks: []api.ReadinessCheck{
 			{Name: "postgres", Check: db.Ping},
 			{Name: "redis", Check: rdb.Ping},

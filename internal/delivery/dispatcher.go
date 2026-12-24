@@ -26,12 +26,26 @@ type ResultStore interface {
 	MarkDead(ctx context.Context, id string, attempt int, statusCode *int, errMsg string) error
 }
 
+// Delivery outcomes reported to a Recorder.
+const (
+	OutcomeSucceeded = "succeeded"
+	OutcomeRetry     = "retry"
+	OutcomeDead      = "dead"
+)
+
+// Recorder observes delivery attempt outcomes for metrics. A nil Recorder
+// disables recording.
+type Recorder interface {
+	RecordAttempt(outcome string, latency time.Duration)
+}
+
 // Dispatcher performs one delivery attempt and persists its outcome.
 type Dispatcher struct {
 	client      *http.Client
 	store       ResultStore
 	log         *slog.Logger
-	signer      Signer // nil until M4
+	signer      Signer
+	recorder    Recorder
 	maxAttempts int
 	backoffBase time.Duration
 	backoffCap  time.Duration
@@ -46,6 +60,7 @@ type Config struct {
 	Store       ResultStore
 	Log         *slog.Logger
 	Signer      Signer
+	Recorder    Recorder
 	MaxAttempts int
 	BackoffBase time.Duration
 	BackoffCap  time.Duration
@@ -62,6 +77,7 @@ func NewDispatcher(cfg Config) *Dispatcher {
 		store:       cfg.Store,
 		log:         cfg.Log,
 		signer:      cfg.Signer,
+		recorder:    cfg.Recorder,
 		maxAttempts: cfg.MaxAttempts,
 		backoffBase: cfg.BackoffBase,
 		backoffCap:  cfg.BackoffCap,
@@ -85,7 +101,9 @@ func NewDispatcher(cfg Config) *Dispatcher {
 // a failed HTTP attempt is a normal, recorded outcome, not an error.
 func (d *Dispatcher) Deliver(ctx context.Context, ld store.LeasedDelivery) error {
 	ts := d.now().Unix()
+	start := d.now()
 	code, attemptErr := d.attempt(ctx, ld, ts)
+	latency := d.now().Sub(start)
 	newAttempt := ld.AttemptCount + 1
 
 	if attemptErr == nil && code >= 200 && code < 300 {
@@ -95,6 +113,7 @@ func (d *Dispatcher) Deliver(ctx context.Context, ld store.LeasedDelivery) error
 			slog.Int("status", code),
 			slog.Int("attempt", newAttempt),
 		)
+		d.record(OutcomeSucceeded, latency)
 		return d.store.MarkSucceeded(ctx, ld.DeliveryID, newAttempt, code)
 	}
 
@@ -111,6 +130,7 @@ func (d *Dispatcher) Deliver(ctx context.Context, ld store.LeasedDelivery) error
 			slog.Int("attempt", newAttempt),
 			slog.String("reason", errMsg),
 		)
+		d.record(OutcomeDead, latency)
 		return d.store.MarkDead(ctx, ld.DeliveryID, newAttempt, codePtr, errMsg)
 	}
 
@@ -123,7 +143,15 @@ func (d *Dispatcher) Deliver(ctx context.Context, ld store.LeasedDelivery) error
 		slog.Duration("delay", delay),
 		slog.String("reason", errMsg),
 	)
+	d.record(OutcomeRetry, latency)
 	return d.store.MarkPendingRetry(ctx, ld.DeliveryID, newAttempt, next, codePtr, errMsg)
+}
+
+// record reports an attempt outcome to the recorder when one is configured.
+func (d *Dispatcher) record(outcome string, latency time.Duration) {
+	if d.recorder != nil {
+		d.recorder.RecordAttempt(outcome, latency)
+	}
 }
 
 // attempt performs the HTTP POST. It returns the status code (0 on a transport

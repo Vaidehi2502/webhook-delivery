@@ -263,3 +263,124 @@ func (f *fakeStore) GetEvent(_ context.Context, tenantID, id string) (model.Even
 	}
 	return ev, f.deliveries[id], nil
 }
+
+// --- DeliveryRepo ---
+
+// tenantOwnsEvent reports whether eventID belongs to tenantID (caller holds mu).
+func (f *fakeStore) tenantOwnsEvent(tenantID, eventID string) bool {
+	ev, ok := f.events[eventID]
+	return ok && ev.TenantID == tenantID
+}
+
+func (f *fakeStore) ListDeliveries(_ context.Context, tenantID string, flt store.DeliveryFilter) ([]model.Delivery, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []model.Delivery
+	for _, ds := range f.deliveries {
+		for _, d := range ds {
+			if !f.tenantOwnsEvent(tenantID, d.EventID) {
+				continue
+			}
+			if flt.Status != "" && string(d.Status) != flt.Status {
+				continue
+			}
+			if flt.EndpointID != "" && d.EndpointID != flt.EndpointID {
+				continue
+			}
+			out = append(out, d)
+		}
+	}
+	// Apply offset/limit deterministically enough for tests.
+	if flt.Offset >= len(out) {
+		return nil, nil
+	}
+	out = out[flt.Offset:]
+	if flt.Limit > 0 && flt.Limit < len(out) {
+		out = out[:flt.Limit]
+	}
+	return out, nil
+}
+
+func (f *fakeStore) findDelivery(tenantID, id string) (string, int, bool) {
+	for evID, ds := range f.deliveries {
+		for i, d := range ds {
+			if d.ID == id && f.tenantOwnsEvent(tenantID, d.EventID) {
+				return evID, i, true
+			}
+		}
+	}
+	return "", 0, false
+}
+
+func (f *fakeStore) GetDelivery(_ context.Context, tenantID, id string) (model.Delivery, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	evID, i, ok := f.findDelivery(tenantID, id)
+	if !ok {
+		return model.Delivery{}, store.ErrNotFound
+	}
+	return f.deliveries[evID][i], nil
+}
+
+func (f *fakeStore) ReplayDelivery(_ context.Context, tenantID, id string) (model.Delivery, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	evID, i, ok := f.findDelivery(tenantID, id)
+	if !ok {
+		return model.Delivery{}, store.ErrNotFound
+	}
+	d := f.deliveries[evID][i]
+	if d.Status != model.DeliveryDead && d.Status != model.DeliverySucceeded {
+		return model.Delivery{}, store.ErrConflict
+	}
+	d.Status = model.DeliveryPending
+	d.AttemptCount = 0
+	d.LastStatusCode = nil
+	d.LastError = nil
+	d.DeliveredAt = nil
+	d.NextAttemptAt = time.Now()
+	d.UpdatedAt = time.Now()
+	f.deliveries[evID][i] = d
+	return d, nil
+}
+
+func (f *fakeStore) ReplayDeadDeliveries(_ context.Context, tenantID, endpointID string) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var n int64
+	for evID, ds := range f.deliveries {
+		for i, d := range ds {
+			if !f.tenantOwnsEvent(tenantID, d.EventID) || d.Status != model.DeliveryDead {
+				continue
+			}
+			if endpointID != "" && d.EndpointID != endpointID {
+				continue
+			}
+			d.Status = model.DeliveryPending
+			d.AttemptCount = 0
+			d.LastStatusCode = nil
+			d.LastError = nil
+			d.DeliveredAt = nil
+			d.NextAttemptAt = time.Now()
+			d.UpdatedAt = time.Now()
+			f.deliveries[evID][i] = d
+			n++
+		}
+	}
+	return n, nil
+}
+
+// setDeliveryStatus is a test helper to put a delivery into a given state.
+func (f *fakeStore) setDeliveryStatus(id string, status model.DeliveryStatus) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for evID, ds := range f.deliveries {
+		for i := range ds {
+			if ds[i].ID == id {
+				ds[i].Status = status
+				f.deliveries[evID] = ds
+				return
+			}
+		}
+	}
+}

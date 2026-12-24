@@ -91,6 +91,9 @@ services:
       WDS_DATABASE_URL: "postgres://webhook:webhook@postgres:5432/webhook?sslmode=disable"
       WDS_REDIS_URL: "redis://redis:6379/0"
       WDS_SECRET_ENCRYPTION_KEY: "${WDS_SECRET_ENCRYPTION_KEY:-}"
+      WDS_WORKER_METRICS_ADDR: ":9091"
+    ports:
+      - "9091:9091"
 
 volumes:
   pgdata:

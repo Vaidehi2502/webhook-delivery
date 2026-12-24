@@ -2,8 +2,12 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
+
+	"github.com/Vaidehi2502/webhook-delivery/internal/model"
+	"github.com/jackc/pgx/v5"
 )
 
 // LeasedDelivery is a delivery leased for one attempt, joined with the event
@@ -101,6 +105,121 @@ func (s *Store) MarkDead(ctx context.Context, id string, attempt int, statusCode
 		WHERE id = $1`
 	_, err := s.pool.Exec(ctx, q, id, attempt, statusCode, errMsg)
 	return err
+}
+
+// DeliveryFilter narrows a delivery listing. Empty fields are not applied.
+type DeliveryFilter struct {
+	Status     string // pending | in_flight | succeeded | dead
+	EndpointID string
+	Limit      int
+	Offset     int
+}
+
+// ListDeliveries returns a tenant's deliveries, newest first, applying the
+// filter. Tenant ownership is enforced by joining through events.
+func (s *Store) ListDeliveries(ctx context.Context, tenantID string, f DeliveryFilter) ([]model.Delivery, error) {
+	const q = `
+		SELECT d.id, d.event_id, d.endpoint_id, d.status, d.attempt_count, d.next_attempt_at,
+		       d.last_status_code, d.last_error, d.delivered_at, d.created_at, d.updated_at
+		FROM deliveries d
+		JOIN events e ON e.id = d.event_id
+		WHERE e.tenant_id = $1
+		  AND ($2::text IS NULL OR d.status = $2)
+		  AND ($3::text IS NULL OR d.endpoint_id::text = $3)
+		ORDER BY d.created_at DESC
+		LIMIT $4 OFFSET $5`
+	rows, err := s.pool.Query(ctx, q, tenantID, nullIfEmpty(f.Status), nullIfEmpty(f.EndpointID), f.Limit, f.Offset)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return collectDeliveries(rows)
+}
+
+// GetDelivery fetches one of a tenant's deliveries by id.
+func (s *Store) GetDelivery(ctx context.Context, tenantID, id string) (model.Delivery, error) {
+	const q = `
+		SELECT d.id, d.event_id, d.endpoint_id, d.status, d.attempt_count, d.next_attempt_at,
+		       d.last_status_code, d.last_error, d.delivered_at, d.created_at, d.updated_at
+		FROM deliveries d
+		JOIN events e ON e.id = d.event_id
+		WHERE d.id = $1 AND e.tenant_id = $2`
+	d, err := scanDelivery(s.pool.QueryRow(ctx, q, id, tenantID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.Delivery{}, ErrNotFound
+	}
+	return d, err
+}
+
+// ReplayDelivery requeues a terminal (dead or succeeded) delivery for a fresh
+// round of attempts. It returns ErrNotFound if the delivery is not the
+// tenant's, and ErrConflict if it is still pending or in flight.
+func (s *Store) ReplayDelivery(ctx context.Context, tenantID, id string) (model.Delivery, error) {
+	d, err := s.GetDelivery(ctx, tenantID, id)
+	if err != nil {
+		return model.Delivery{}, err
+	}
+	if d.Status != model.DeliveryDead && d.Status != model.DeliverySucceeded {
+		return model.Delivery{}, ErrConflict
+	}
+	const q = `
+		UPDATE deliveries
+		SET status = 'pending', attempt_count = 0, next_attempt_at = now(),
+		    last_status_code = NULL, last_error = NULL, delivered_at = NULL, updated_at = now()
+		WHERE id = $1
+		RETURNING id, event_id, endpoint_id, status, attempt_count, next_attempt_at,
+		          last_status_code, last_error, delivered_at, created_at, updated_at`
+	return scanDelivery(s.pool.QueryRow(ctx, q, id))
+}
+
+// ReplayDeadDeliveries requeues all of a tenant's dead deliveries, optionally
+// limited to one endpoint. It returns how many were requeued.
+func (s *Store) ReplayDeadDeliveries(ctx context.Context, tenantID, endpointID string) (int64, error) {
+	const q = `
+		UPDATE deliveries d
+		SET status = 'pending', attempt_count = 0, next_attempt_at = now(),
+		    last_status_code = NULL, last_error = NULL, delivered_at = NULL, updated_at = now()
+		FROM events e
+		WHERE e.id = d.event_id AND e.tenant_id = $1 AND d.status = 'dead'
+		  AND ($2::text IS NULL OR d.endpoint_id::text = $2)`
+	tag, err := s.pool.Exec(ctx, q, tenantID, nullIfEmpty(endpointID))
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+
+// CountDeliveriesByStatus returns the number of deliveries in each status
+// across all tenants, for operational metrics. Missing statuses are zero.
+func (s *Store) CountDeliveriesByStatus(ctx context.Context) (map[string]int64, error) {
+	counts := map[string]int64{
+		string(model.DeliveryPending):   0,
+		string(model.DeliveryInFlight):  0,
+		string(model.DeliverySucceeded): 0,
+		string(model.DeliveryDead):      0,
+	}
+	rows, err := s.pool.Query(ctx, `SELECT status, count(*) FROM deliveries GROUP BY status`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var status string
+		var n int64
+		if err := rows.Scan(&status, &n); err != nil {
+			return nil, err
+		}
+		counts[status] = n
+	}
+	return counts, rows.Err()
+}
+
+// nullIfEmpty returns a nil *string for "" so a SQL filter can be skipped.
+func nullIfEmpty(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
 }
 
 // ReclaimExpired returns in_flight deliveries whose lease expired (a worker

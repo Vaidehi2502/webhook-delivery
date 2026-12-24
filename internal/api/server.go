@@ -28,8 +28,11 @@ type Deps struct {
 	Keys       APIKeyRepo
 	Endpoints  EndpointRepo
 	Events     EventRepo
+	Deliveries DeliveryRepo
 	AdminToken string
 	Checks     []ReadinessCheck
+	// Metrics, when non-nil, is served (without auth) at GET /metrics.
+	Metrics http.Handler
 }
 
 // Server holds the HTTP handler and its dependencies.
@@ -40,8 +43,10 @@ type Server struct {
 	keys       APIKeyRepo
 	endpoints  EndpointRepo
 	events     EventRepo
+	deliveries DeliveryRepo
 	adminToken string
 	checks     []ReadinessCheck
+	metrics    http.Handler
 }
 
 // New constructs a Server with all routes registered.
@@ -53,8 +58,10 @@ func New(d Deps) *Server {
 		keys:       d.Keys,
 		endpoints:  d.Endpoints,
 		events:     d.Events,
+		deliveries: d.Deliveries,
 		adminToken: d.AdminToken,
 		checks:     d.Checks,
+		metrics:    d.Metrics,
 	}
 	s.routes()
 	return s
@@ -77,9 +84,20 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /v1/tenants/{tenantID}/api-keys", s.requireAdmin(s.handleListAPIKeys))
 	s.mux.HandleFunc("DELETE /v1/tenants/{tenantID}/api-keys/{keyID}", s.requireAdmin(s.handleRevokeAPIKey))
 
+	// Operational: Prometheus metrics (no auth), when configured.
+	if s.metrics != nil {
+		s.mux.Handle("GET /metrics", s.metrics)
+	}
+
 	// Tenant (API key): publishing.
 	s.mux.HandleFunc("POST /v1/events", s.requireTenant(s.handleCreateEvent))
 	s.mux.HandleFunc("GET /v1/events/{id}", s.requireTenant(s.handleGetEvent))
+
+	// Tenant (API key): delivery inspection, dead-letter queue and replay.
+	s.mux.HandleFunc("GET /v1/deliveries", s.requireTenant(s.handleListDeliveries))
+	s.mux.HandleFunc("GET /v1/deliveries/{id}", s.requireTenant(s.handleGetDelivery))
+	s.mux.HandleFunc("POST /v1/deliveries/{id}/replay", s.requireTenant(s.handleReplayDelivery))
+	s.mux.HandleFunc("POST /v1/deliveries/replay-dead", s.requireTenant(s.handleReplayDeadDeliveries))
 
 	// Tenant (API key): endpoint management.
 	s.mux.HandleFunc("POST /v1/endpoints", s.requireTenant(s.handleCreateEndpoint))

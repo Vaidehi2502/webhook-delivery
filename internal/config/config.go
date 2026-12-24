@@ -40,6 +40,7 @@ type Config struct {
 	WorkerConcurrency  int
 	WorkerBatchSize    int
 	WorkerPollInterval time.Duration
+	WorkerMetricsAddr  string // address for the worker's /metrics server
 
 	// AllowPrivateTargets disables the worker's SSRF-safe dialer so deliveries
 	// may reach private, loopback and link-local addresses. It exists only for
@@ -65,6 +66,7 @@ func Load() (Config, error) {
 		SecretEncryptionKey: getEnv("WDS_SECRET_ENCRYPTION_KEY", ""),
 		DatabaseURL:         getEnv("WDS_DATABASE_URL", "postgres://webhook:webhook@localhost:5432/webhook?sslmode=disable"),
 		RedisURL:            getEnv("WDS_REDIS_URL", "redis://localhost:6379/0"),
+		WorkerMetricsAddr:   getEnv("WDS_WORKER_METRICS_ADDR", ":9091"),
 	}
 
 	var err error
