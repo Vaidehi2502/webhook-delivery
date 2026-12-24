@@ -1,0 +1,93 @@
+# Local development stack: Postgres + Redis, plus the api and worker.
+#
+#   docker compose -f deploy/docker-compose.yml up --build
+#
+# Postgres is the durable delivery queue; Redis backs idempotency caching and
+# per-tenant rate limiting (added in later milestones).
+
+name: webhook-delivery
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: webhook
+      POSTGRES_PASSWORD: webhook
+      POSTGRES_DB: webhook
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U webhook -d webhook"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # One-shot migration runner. Applies SQL migrations then exits.
+  migrate:
+    image: migrate/migrate:v4.17.1
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ../migrations:/migrations:ro
+    command:
+      [
+        "-path", "/migrations",
+        "-database", "postgres://webhook:webhook@postgres:5432/webhook?sslmode=disable",
+        "up",
+      ]
+
+  api:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        BINARY: api
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      WDS_ENV: development
+      WDS_HTTP_ADDR: ":8080"
+      WDS_DATABASE_URL: "postgres://webhook:webhook@postgres:5432/webhook?sslmode=disable"
+      WDS_REDIS_URL: "redis://redis:6379/0"
+    ports:
+      - "8080:8080"
+
+  worker:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        BINARY: worker
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      WDS_ENV: development
+      WDS_DATABASE_URL: "postgres://webhook:webhook@postgres:5432/webhook?sslmode=disable"
+      WDS_REDIS_URL: "redis://redis:6379/0"
+
+volumes:
+  pgdata:
