@@ -28,6 +28,7 @@ func main() {
 func run() error {
 	cfg, err := config.Load()
 	if err != nil {
+		logging.New("info").Error("load config", "error", err)
 		return err
 	}
 

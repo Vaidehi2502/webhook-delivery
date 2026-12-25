@@ -140,7 +140,9 @@ The `worker` binary drives delivery:
 
 Each request carries `Webhook-Id` (the event id), `Webhook-Timestamp`,
 `X-Webhook-Event-Type`, `X-Webhook-Delivery-Id`, and the signature described
-below.
+below. Consumers should verify the signature and dedupe on `Webhook-Id` — see
+the **[signature verification guide](docs/verifying-signatures.md)** for
+copy-paste receiver code in Go, Node.js, and Python.
 
 Tunables (env): `WDS_WORKER_CONCURRENCY`, `WDS_WORKER_BATCH_SIZE`,
 `WDS_WORKER_POLL_INTERVAL`, `WDS_MAX_ATTEMPTS`, `WDS_BACKOFF_BASE`,
@@ -281,4 +283,10 @@ loadtest/        k6 load tests (publish + read hot paths)
 - **M4 — security** ✅ HMAC-SHA256 signing + replay protection; SSRF-safe dialer with DNS-rebinding recheck; signing secrets AES-256-GCM encrypted at rest
 - **M5 — operations** ✅ delivery inspection + dead-letter replay APIs; Prometheus metrics (attempt counters, latency histogram, queue-depth / DLQ gauges)
 - **M6 — quality** ✅ OpenAPI 3.0 spec; integration tests on real Postgres (SKIP LOCKED, idempotency, replay, secrets at rest); k6 load tests with a CI Postgres service container
-- **M7** docs, lint/vet/race in CI, polish
+- **M7 — docs & polish** ✅ receiver signature-verification guide (Go/Node/Python); MIT license; CHANGELOG; `make lint`; README polish. Lint/vet/race run in CI across all jobs.
+
+See [`CHANGELOG.md`](CHANGELOG.md) for a per-milestone summary.
+
+## License
+
+[MIT](LICENSE).

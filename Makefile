@@ -50,6 +50,11 @@ vet: ## Run go vet
 fmt: ## Format all Go files
 	$(GO) fmt ./...
 
+.PHONY: lint
+lint: ## Run golangci-lint via Docker (matches the CI lint job)
+	docker run --rm -v "$(CURDIR):/app" -w /app \
+	  golangci/golangci-lint:v1.62.2 golangci-lint run ./...
+
 .PHONY: check
 check: vet test ## Vet then test (the CI gate)
 
