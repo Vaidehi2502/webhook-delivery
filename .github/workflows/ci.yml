@@ -90,6 +90,11 @@ jobs:
         with:
           go-version: "1.27"
           cache: true
-      - uses: golangci/golangci-lint-action@v6
+      # Build golangci-lint from source with this repo's Go toolchain. The
+      # published binaries lag the Go release and golangci-lint refuses to run
+      # when it was built with an older Go than the module targets; goinstall
+      # sidesteps that and keeps its analysis libraries new enough to typecheck.
+      - uses: golangci/golangci-lint-action@v7
         with:
-          version: latest
+          version: v2.16.0
+          install-mode: goinstall

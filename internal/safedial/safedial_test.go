@@ -84,7 +84,7 @@ func TestTransportBlocksLoopback(t *testing.T) {
 	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL, nil)
 	resp, err := client.Do(req)
 	if err == nil {
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		t.Fatal("expected loopback connection to be blocked")
 	}
 	if !strings.Contains(err.Error(), "internal address") {

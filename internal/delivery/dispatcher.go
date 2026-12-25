@@ -175,7 +175,7 @@ func (d *Dispatcher) attempt(ctx context.Context, ld store.LeasedDelivery, ts in
 	if err != nil {
 		return 0, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseBytes))
 	return resp.StatusCode, nil
 }

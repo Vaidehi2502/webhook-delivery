@@ -50,10 +50,12 @@ vet: ## Run go vet
 fmt: ## Format all Go files
 	$(GO) fmt ./...
 
+# Built from source with the repo's Go toolchain (as CI does via goinstall):
+# the published binaries lag the Go release and refuse to run against it.
+GOLANGCI_VERSION ?= v2.16.0
 .PHONY: lint
-lint: ## Run golangci-lint via Docker (matches the CI lint job)
-	docker run --rm -v "$(CURDIR):/app" -w /app \
-	  golangci/golangci-lint:v1.62.2 golangci-lint run ./...
+lint: ## Build & run golangci-lint from source (matches the CI lint job)
+	$(GO) run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_VERSION) run ./...
 
 .PHONY: check
 check: vet test ## Vet then test (the CI gate)
