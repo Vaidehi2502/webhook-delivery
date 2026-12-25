@@ -35,6 +35,52 @@ jobs:
       - name: Test (race)
         run: go test -race ./...
 
+  integration:
+    name: integration (postgres)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: webhook
+          POSTGRES_PASSWORD: webhook
+          POSTGRES_DB: webhook
+        ports:
+          - "5432:5432"
+        options: >-
+          --health-cmd "pg_isready -U webhook -d webhook"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - "6379:6379"
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      WDS_TEST_DATABASE_URL: postgres://webhook:webhook@localhost:5432/webhook?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+          cache: true
+
+      - name: Apply migrations
+        run: |
+          for f in $(ls migrations/*.up.sql | sort); do
+            echo "applying $f"
+            psql "$WDS_TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"
+          done
+
+      - name: Integration tests (race)
+        run: go test -race -tags integration -count=1 ./internal/store/...
+
   lint:
     name: golangci-lint
     runs-on: ubuntu-latest

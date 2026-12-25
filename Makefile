@@ -53,6 +53,16 @@ fmt: ## Format all Go files
 .PHONY: check
 check: vet test ## Vet then test (the CI gate)
 
+# Integration tests run against a real Postgres (tag: integration). They start
+# the stack, apply migrations, then run the tagged tests; they skip cleanly when
+# no database is reachable.
+WDS_TEST_DATABASE_URL ?= postgres://webhook:webhook@localhost:5432/webhook?sslmode=disable
+
+.PHONY: test-integration
+test-integration: deps migrate ## Run integration tests against a real Postgres
+	WDS_TEST_DATABASE_URL="$(WDS_TEST_DATABASE_URL)" \
+	  $(GO) test -tags integration -count=1 ./internal/store/...
+
 .PHONY: up
 up: ## Start the full local stack (postgres, redis, api, worker)
 	$(COMPOSE) up --build
@@ -82,3 +92,18 @@ migrate-down: ## Roll back the last migration
 .PHONY: migrate-create
 migrate-create: ## Scaffold a migration: make migrate-create name=add_events
 	$(MIGRATE) create -ext sql -dir /migrations -seq $(name)
+
+# Load tests run k6 via Docker against a stack started with an admin token.
+# Set ADMIN_TOKEN (and optionally BASE_URL, PEAK_RPS, DURATION, ...).
+ADMIN_TOKEN ?=
+K6 = docker run --rm --network host -v "$(CURDIR)/loadtest:/lt" \
+  -e ADMIN_TOKEN="$(ADMIN_TOKEN)" -e BASE_URL -e PEAK_RPS -e DURATION \
+  -e ENDPOINTS -e VUS -e SEED -e API_KEY grafana/k6:latest run
+
+.PHONY: load
+load: ## k6 publish load test (set ADMIN_TOKEN=...)
+	$(K6) /lt/publish.js
+
+.PHONY: load-read
+load-read: ## k6 read load test (set ADMIN_TOKEN=...)
+	$(K6) /lt/read.js

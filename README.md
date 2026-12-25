@@ -8,12 +8,13 @@ endpoints, handling the failure modes that make webhooks hard in production:
 endpoints that time out, return errors, or go offline, and clients that retry
 publish requests.
 
-> **Status:** under active construction. Through milestone **M5** — the full
+> **Status:** under active construction. Through milestone **M6** — the full
 > delivery path (idempotent publish, a Postgres-backed queue, a concurrent
 > worker with exponential backoff and a dead-letter queue), the security layer
 > (HMAC-SHA256 signing with replay protection, an SSRF-safe dialer, signing
-> secrets encrypted at rest), and operations: delivery inspection + replay APIs
-> and Prometheus metrics. See the
+> secrets encrypted at rest), operations (delivery inspection + replay APIs and
+> Prometheus metrics), and quality: an [OpenAPI spec](api/openapi.yaml),
+> integration tests on real Postgres, and [k6 load tests](loadtest/). See the
 > [roadmap](#roadmap) for what's next.
 
 ## Design at a glance
@@ -197,6 +198,46 @@ on its HTTP port, the worker on `WDS_WORKER_METRICS_ADDR` (default `:9091`):
 - `wds_deliveries{status}` — gauge sampled from Postgres at scrape time;
   `status="pending"` is queue depth and `status="dead"` is the DLQ size.
 
+### API specification (M6)
+
+The complete REST API is described in [`api/openapi.yaml`](api/openapi.yaml)
+(OpenAPI 3.0) — every route, the two bearer-auth schemes, request/response
+schemas, and error envelopes. Render it with any OpenAPI viewer, e.g.:
+
+```sh
+docker run --rm -p 8088:8080 -e SWAGGER_JSON=/spec/openapi.yaml \
+  -v "$PWD/api:/spec" swaggerapi/swagger-ui   # open http://localhost:8088
+```
+
+### Testing (M6)
+
+Two tiers:
+
+- **Unit tests** run everywhere with no dependencies (`make test` / `make check`),
+  using in-memory fakes for the store.
+- **Integration tests** (build tag `integration`) run the real SQL — `SKIP
+  LOCKED` leasing, `ON CONFLICT` idempotency, the fan-out and replay CTEs, crash
+  reclaim, tenant isolation, and secret encryption at rest — against a live
+  Postgres. They skip cleanly when no database is reachable.
+
+```sh
+make test-integration    # starts Postgres, applies migrations, runs tagged tests
+```
+
+### Load tests (M6)
+
+k6 scripts under [`loadtest/`](loadtest/) exercise the publish and read hot
+paths and self-bootstrap a tenant through the admin API. On a single-node dev
+box one `api` process sustains **~1,000 events/sec** (event insert + fan-out to
+3 endpoints in one transaction) with a sub-10 ms p99 at 800 rps; past the
+connection-pool ceiling (~1,400 rps) latency rises but the error rate stays at
+0%. See [`loadtest/README.md`](loadtest/README.md) for the full numbers.
+
+```sh
+WDS_ADMIN_TOKEN=secret ./bin/api &
+make load ADMIN_TOKEN=secret        # k6 publish test via Docker
+```
+
 ## Development
 
 ```sh
@@ -206,7 +247,8 @@ make help    # list all targets
 ```
 
 CI runs on every push and pull request (`.github/workflows/ci.yml`): gofmt
-check, `go vet`, build, race tests, and golangci-lint.
+check, `go vet`, build, race tests, integration tests against a Postgres service
+container, and golangci-lint.
 
 ## Layout
 
@@ -225,8 +267,9 @@ internal/model/  shared domain types
 internal/config  config loading from env
 internal/logging structured logger
 migrations/      SQL migrations (golang-migrate format)
+api/             OpenAPI 3.0 specification
 deploy/          Dockerfile + docker-compose stack
-load/            k6 load tests
+loadtest/        k6 load tests (publish + read hot paths)
 ```
 
 ## Roadmap
@@ -237,5 +280,5 @@ load/            k6 load tests
 - **M3 — delivery** ✅ worker: SKIP LOCKED leasing, concurrent delivery, backoff + jitter, DLQ, crash reaper
 - **M4 — security** ✅ HMAC-SHA256 signing + replay protection; SSRF-safe dialer with DNS-rebinding recheck; signing secrets AES-256-GCM encrypted at rest
 - **M5 — operations** ✅ delivery inspection + dead-letter replay APIs; Prometheus metrics (attempt counters, latency histogram, queue-depth / DLQ gauges)
-- **M6** OpenAPI spec; integration tests on real Postgres; k6 load tests
+- **M6 — quality** ✅ OpenAPI 3.0 spec; integration tests on real Postgres (SKIP LOCKED, idempotency, replay, secrets at rest); k6 load tests with a CI Postgres service container
 - **M7** docs, lint/vet/race in CI, polish

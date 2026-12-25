@@ -1,0 +1,633 @@
+openapi: 3.0.3
+info:
+  title: Webhook Delivery Service API
+  version: "1.0.0"
+  description: |
+    Multi-tenant service for reliable, signed, SSRF-protected webhook delivery.
+
+    ## Authentication
+
+    Two credential types, both passed as `Authorization: Bearer <token>`:
+
+    - **Admin token** — a single static token (`WDS_ADMIN_TOKEN`) that authorizes
+      tenant and API-key bootstrap under `/v1/tenants`. When the server starts
+      without an admin token, these routes return `503 admin_disabled`.
+    - **Tenant API key** — per-tenant keys minted by an admin. They authorize all
+      other `/v1/*` routes and scope every operation to the owning tenant. Only
+      the key prefix and a SHA-256 hash are stored; the plaintext key is returned
+      exactly once at creation.
+
+    ## Errors
+
+    Every error response uses a uniform envelope:
+
+    ```json
+    { "error": { "code": "invalid_body", "message": "..." } }
+    ```
+
+    ## Idempotency
+
+    `POST /v1/events` accepts an optional `Idempotency-Key` header. Re-publishing
+    with the same key returns the original event (HTTP 200) and never creates
+    duplicate deliveries.
+
+servers:
+  - url: http://localhost:8080
+    description: Local development
+
+tags:
+  - name: Operational
+    description: Health, readiness, version, and metrics. No authentication.
+  - name: Admin
+    description: Tenant and API-key bootstrap. Requires the static admin token.
+  - name: Endpoints
+    description: Tenant-scoped delivery target management. Requires an API key.
+  - name: Events
+    description: Event publishing and inspection. Requires an API key.
+  - name: Deliveries
+    description: Delivery inspection, dead-letter queue, and replay. Requires an API key.
+
+paths:
+  /healthz:
+    get:
+      tags: [Operational]
+      summary: Liveness probe
+      operationId: healthz
+      security: []
+      responses:
+        "200":
+          description: The process is alive.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: ok }
+
+  /readyz:
+    get:
+      tags: [Operational]
+      summary: Readiness probe
+      operationId: readyz
+      description: Reports per-dependency readiness (Postgres, Redis). Returns 503 if any check fails.
+      security: []
+      responses:
+        "200":
+          description: All dependencies are ready.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Readiness" }
+        "503":
+          description: One or more dependencies are not ready.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Readiness" }
+
+  /version:
+    get:
+      tags: [Operational]
+      summary: Build version
+      operationId: getVersion
+      security: []
+      responses:
+        "200":
+          description: Version, commit, and build date.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  version: { type: string, example: v1.0.0 }
+                  commit: { type: string, example: 2dd0707 }
+                  date: { type: string, example: "2026-12-26T00:00:00Z" }
+
+  /metrics:
+    get:
+      tags: [Operational]
+      summary: Prometheus metrics
+      operationId: getMetrics
+      description: |
+        Prometheus exposition format. Served by the api on its HTTP port and by
+        the worker on `WDS_WORKER_METRICS_ADDR`. Exposes
+        `wds_delivery_attempts_total`, `wds_delivery_duration_seconds`, and the
+        `wds_deliveries` gauge.
+      security: []
+      responses:
+        "200":
+          description: Metrics in Prometheus text exposition format.
+          content:
+            text/plain: {}
+
+  /v1/tenants:
+    post:
+      tags: [Admin]
+      summary: Create a tenant
+      operationId: createTenant
+      security: [{ adminToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, example: Acme Inc }
+      responses:
+        "201":
+          description: Tenant created.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Tenant" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "503": { $ref: "#/components/responses/AdminDisabled" }
+
+  /v1/tenants/{tenantID}/api-keys:
+    parameters:
+      - $ref: "#/components/parameters/TenantID"
+    post:
+      tags: [Admin]
+      summary: Mint an API key for a tenant
+      operationId: createApiKey
+      description: The plaintext key is returned exactly once, in the `key` field.
+      security: [{ adminToken: [] }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string, example: production }
+      responses:
+        "201":
+          description: Key created. `key` holds the plaintext token (shown once).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/APIKeyWithSecret" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "503": { $ref: "#/components/responses/AdminDisabled" }
+    get:
+      tags: [Admin]
+      summary: List a tenant's API keys
+      operationId: listApiKeys
+      description: Secrets are never returned.
+      security: [{ adminToken: [] }]
+      responses:
+        "200":
+          description: The tenant's keys.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  api_keys:
+                    type: array
+                    items: { $ref: "#/components/schemas/APIKey" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "503": { $ref: "#/components/responses/AdminDisabled" }
+
+  /v1/tenants/{tenantID}/api-keys/{keyID}:
+    parameters:
+      - $ref: "#/components/parameters/TenantID"
+      - name: keyID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Admin]
+      summary: Revoke an API key
+      operationId: revokeApiKey
+      security: [{ adminToken: [] }]
+      responses:
+        "204": { description: Key revoked. }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "503": { $ref: "#/components/responses/AdminDisabled" }
+
+  /v1/endpoints:
+    post:
+      tags: [Endpoints]
+      summary: Register a delivery endpoint
+      operationId: createEndpoint
+      description: |
+        Returns the generated signing secret exactly once, in `signing_secret`.
+        The URL must be `http`/`https` and must not be a literal internal IP;
+        hostnames that resolve to internal addresses are additionally blocked at
+        delivery time by the SSRF-safe dialer.
+      security: [{ apiKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [url]
+              properties:
+                url: { type: string, format: uri, example: "https://example.com/webhooks" }
+                description: { type: string, example: Primary receiver }
+      responses:
+        "201":
+          description: Endpoint created. `signing_secret` is shown once.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EndpointWithSecret" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    get:
+      tags: [Endpoints]
+      summary: List endpoints
+      operationId: listEndpoints
+      security: [{ apiKey: [] }]
+      responses:
+        "200":
+          description: The tenant's endpoints.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  endpoints:
+                    type: array
+                    items: { $ref: "#/components/schemas/Endpoint" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /v1/endpoints/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ID"
+    get:
+      tags: [Endpoints]
+      summary: Get an endpoint
+      operationId: getEndpoint
+      security: [{ apiKey: [] }]
+      responses:
+        "200":
+          description: The endpoint.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Endpoint" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [Endpoints]
+      summary: Update an endpoint
+      operationId: updateEndpoint
+      description: All fields are optional; only those present are changed.
+      security: [{ apiKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                url: { type: string, format: uri }
+                description: { type: string }
+                disabled: { type: boolean }
+      responses:
+        "200":
+          description: The updated endpoint.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Endpoint" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    delete:
+      tags: [Endpoints]
+      summary: Delete an endpoint
+      operationId: deleteEndpoint
+      security: [{ apiKey: [] }]
+      responses:
+        "204": { description: Endpoint deleted. }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /v1/events:
+    post:
+      tags: [Events]
+      summary: Publish an event
+      operationId: publishEvent
+      description: |
+        Publishes an event and fans it out to the tenant's enabled endpoints,
+        creating one pending delivery per endpoint. With an `Idempotency-Key`
+        header, a repeated publish returns the original event (200) with no new
+        deliveries.
+      security: [{ apiKey: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: Up to 255 characters. Makes the publish safe to retry.
+          schema: { type: string, maxLength: 255 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [type, payload]
+              properties:
+                type: { type: string, example: user.created }
+                payload:
+                  type: object
+                  description: Arbitrary JSON delivered to endpoints.
+                  example: { "user_id": "u_123" }
+      responses:
+        "201":
+          description: Event published for the first time.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PublishResponse" }
+        "200":
+          description: Idempotent replay; the original event is returned.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PublishResponse" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /v1/events/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ID"
+    get:
+      tags: [Events]
+      summary: Get an event and its deliveries
+      operationId: getEvent
+      security: [{ apiKey: [] }]
+      responses:
+        "200":
+          description: The event and its deliveries.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  event: { $ref: "#/components/schemas/Event" }
+                  deliveries:
+                    type: array
+                    items: { $ref: "#/components/schemas/Delivery" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /v1/deliveries:
+    get:
+      tags: [Deliveries]
+      summary: List deliveries
+      operationId: listDeliveries
+      description: |
+        Lists the tenant's deliveries, newest first, with optional filters.
+        Use `status=dead` to inspect the dead-letter queue.
+      security: [{ apiKey: [] }]
+      parameters:
+        - name: status
+          in: query
+          schema: { $ref: "#/components/schemas/DeliveryStatus" }
+        - name: endpoint_id
+          in: query
+          schema: { type: string, format: uuid }
+        - name: limit
+          in: query
+          description: 1–200, default 50. Values above 200 are clamped.
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: offset
+          in: query
+          schema: { type: integer, minimum: 0, default: 0 }
+      responses:
+        "200":
+          description: A page of deliveries.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  deliveries:
+                    type: array
+                    items: { $ref: "#/components/schemas/Delivery" }
+                  limit: { type: integer, example: 50 }
+                  offset: { type: integer, example: 0 }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /v1/deliveries/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ID"
+    get:
+      tags: [Deliveries]
+      summary: Get a delivery
+      operationId: getDelivery
+      security: [{ apiKey: [] }]
+      responses:
+        "200":
+          description: The delivery.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Delivery" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /v1/deliveries/{id}/replay:
+    parameters:
+      - $ref: "#/components/parameters/ID"
+    post:
+      tags: [Deliveries]
+      summary: Replay a terminal delivery
+      operationId: replayDelivery
+      description: |
+        Requeues a `dead` or `succeeded` delivery for another round of attempts,
+        resetting its attempt count. Returns 409 if the delivery is still
+        `pending` or `in_flight`.
+      security: [{ apiKey: [] }]
+      responses:
+        "200":
+          description: The requeued delivery.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Delivery" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /v1/deliveries/replay-dead:
+    post:
+      tags: [Deliveries]
+      summary: Replay the dead-letter queue
+      operationId: replayDeadDeliveries
+      description: Requeues all of the tenant's dead deliveries, optionally scoped to one endpoint.
+      security: [{ apiKey: [] }]
+      parameters:
+        - name: endpoint_id
+          in: query
+          required: false
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The number of deliveries requeued.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  replayed: { type: integer, example: 12 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+components:
+  securitySchemes:
+    adminToken:
+      type: http
+      scheme: bearer
+      description: Static admin token (`WDS_ADMIN_TOKEN`).
+    apiKey:
+      type: http
+      scheme: bearer
+      description: Per-tenant API key.
+
+  parameters:
+    TenantID:
+      name: tenantID
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    ID:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+
+  responses:
+    BadRequest:
+      description: Malformed or invalid request.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unauthorized:
+      description: Missing or invalid credentials.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    NotFound:
+      description: Resource not found.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Conflict:
+      description: The request conflicts with the resource's current state.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    AdminDisabled:
+      description: Admin endpoints are disabled (no admin token configured).
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+
+  schemas:
+    Error:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code: { type: string, example: invalid_body }
+            message: { type: string, example: name is required }
+
+    Readiness:
+      type: object
+      properties:
+        ready: { type: boolean }
+        checks:
+          type: object
+          additionalProperties: { type: string }
+          example: { postgres: ok, redis: ok }
+
+    Tenant:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        created_at: { type: string, format: date-time }
+
+    APIKey:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        tenant_id: { type: string, format: uuid }
+        name: { type: string }
+        prefix: { type: string, description: Non-secret lookup prefix. }
+        created_at: { type: string, format: date-time }
+        last_used_at: { type: string, format: date-time, nullable: true }
+        revoked_at: { type: string, format: date-time, nullable: true }
+
+    APIKeyWithSecret:
+      allOf:
+        - $ref: "#/components/schemas/APIKey"
+        - type: object
+          properties:
+            key:
+              type: string
+              description: Plaintext token. Present only in the creation response.
+
+    Endpoint:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        tenant_id: { type: string, format: uuid }
+        url: { type: string, format: uri }
+        description: { type: string }
+        disabled: { type: boolean }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    EndpointWithSecret:
+      allOf:
+        - $ref: "#/components/schemas/Endpoint"
+        - type: object
+          properties:
+            signing_secret:
+              type: string
+              description: >
+                Base64url (raw, unpadded) HMAC signing secret. Present only in
+                the creation response. Used to verify `Webhook-Signature`.
+
+    Event:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        tenant_id: { type: string, format: uuid }
+        idempotency_key: { type: string, nullable: true }
+        type: { type: string }
+        payload: { type: object }
+        created_at: { type: string, format: date-time }
+
+    DeliveryStatus:
+      type: string
+      enum: [pending, in_flight, succeeded, dead]
+
+    Delivery:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        event_id: { type: string, format: uuid }
+        endpoint_id: { type: string, format: uuid }
+        status: { $ref: "#/components/schemas/DeliveryStatus" }
+        attempt_count: { type: integer }
+        next_attempt_at: { type: string, format: date-time }
+        last_status_code: { type: integer, nullable: true }
+        last_error: { type: string, nullable: true }
+        delivered_at: { type: string, format: date-time, nullable: true }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    PublishResponse:
+      type: object
+      properties:
+        event: { $ref: "#/components/schemas/Event" }
+        deliveries:
+          type: array
+          items: { $ref: "#/components/schemas/Delivery" }
+        idempotent_replay:
+          type: boolean
+          description: True when the event already existed for the given idempotency key.
